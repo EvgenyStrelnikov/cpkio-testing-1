@@ -1482,9 +1482,10 @@
     }
   ],
   "selection": {
-    "count": 40
+    "count": 60,
+    "unique_by_text": true
   },
-  "test_seconds": 1800,
+  "test_seconds": 3600,
   "imports": [
     {
       "filename": "Тест_Кассиры.docx",
@@ -1494,3 +1495,4 @@
     }
   ]
 }
+

@@ -8,7 +8,7 @@ from urllib.parse import urlsplit, quote
 from appeals import AppealsMixin, initialize_appeals, error_review, correct_answer, validate_answer
 from messaging import MessagingMixin, initialize_messaging, start_mail_worker
 from accounts import AccountMixin, initialize_accounts, privileged_surname
-from testbanks import initialize_test_banks, active_bank, parse_docx, select_questions, remove_bank, discard_attempt, configure_department_bank, question_count
+from testbanks import initialize_test_banks, active_bank, parse_docx, select_questions, remove_bank, discard_attempt, configure_department_bank, question_count, question_history
 from consent import CONSENT_VERSION, MIME as CONSENT_MIME, template_text, build_document
 
 ROOT = Path(__file__).parent
@@ -22,8 +22,8 @@ MILL = json.loads((ROOT / 'mill.json').read_text())
 CASHIER = json.loads((ROOT / 'cashier.json').read_text())
 LAGUNA = json.loads((ROOT / 'laguna.json').read_text())
 CLEANER = json.loads((ROOT / 'cleaner.json').read_text())
-CASHIER_FULL = CASHIER
-CASHIER_FULL['test_seconds']=1800
+CASHIER_FULL = configure_department_bank(CASHIER, 'Служба кассиров')
+CASHIER = CASHIER_FULL
 MECHANIC = json.loads((ROOT / 'mechanic-combined.json').read_text())
 MECHANIC['test_seconds']=2700
 MECHANIC=configure_department_bank(MECHANIC, 'Служба эксплуатации')
@@ -189,7 +189,7 @@ def digest(token):
 
 def test_duration(bank, position):
     if position in ('mechanic', 'electrician'):return 2700
-    if position=='cashier':return 1800
+    if position=='cashier':return 3600
     return bank.get('test_seconds',1800 if position=='cleaner' else TEST_SECONDS)
 
 def ticket(attraction='seventh-heaven', position='operator', previous_attempts=()):
@@ -640,7 +640,7 @@ class Handler(AppealsMixin, MessagingMixin, AccountMixin, BaseHTTPRequestHandler
                     attraction=p.get('attraction','seventh-heaven')
                     if not isinstance(attraction,str) or attraction not in MODULES or attraction=='cleaner-basics':raise ValueError('Выберите аттракцион из списка')
                 bank=loaded['bank'] if loaded else bank_for(attraction,s['position']);questions={q['id']:q for q in bank['questions']}
-                history=c.execute('SELECT a.questions FROM test_question_assignments ca JOIN attempts a ON a.id=ca.attempt_id WHERE ca.user_id=? AND ca.version=? AND a.finished IS NOT NULL ORDER BY ca.id DESC',(s['user_id'],bank['version'])).fetchall() if is_question_bank_test(attraction) else []
+                history=question_history(c,s['user_id'],bank) if is_question_bank_test(attraction) else []
                 qs=[questions[i] for i in (select_questions(bank,history) if loaded else ticket(attraction,s['position'],history))];aid=secrets.token_urlsafe(16);now=int(time.time())
                 c.execute('INSERT INTO attempts(id,session,employee,started,version,questions,answers,attraction,position,deadline,questionnaire,user_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(aid,s['token'],s['employee'],now,bank['version'],json.dumps(qs,ensure_ascii=False),'{}',attraction,s['position'],now+test_duration(bank,s['position']),json.dumps(questionnaire,ensure_ascii=False),s['user_id']))
                 if is_question_bank_test(attraction):c.execute('INSERT INTO test_question_assignments(user_id,attempt_id,version) VALUES(?,?,?)',(s['user_id'],aid,bank['version']))
@@ -708,3 +708,4 @@ if __name__=='__main__':
     initialize()
     start_mail_worker(db)
     ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8000'))),Handler).serve_forever()
+

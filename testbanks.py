@@ -11,7 +11,7 @@ ELECTRICAL_SUPPLEMENT = json.loads((Path(__file__).parent / 'electrical-group3.j
 
 def configure_department_bank(bank, department):
  if department == 'Служба кассиров':
-  return dict(bank, selection=dict(bank.get('selection', {}), count=40), test_seconds=1800)
+  return dict(bank, selection=dict(bank.get('selection', {}), count=60, half=False, unique_by_text=True), test_seconds=3600)
  if department not in TECHNICAL_DEPARTMENTS:
   return bank
  result = dict(bank, selection=dict(bank.get('selection', {}), count=TECHNICAL_TICKET_COUNT))
@@ -34,7 +34,7 @@ def question_count(bank, count=None):
   count = len(bank['questions']) // 2 if bank.get('selection', {}).get('half') else bank.get('selection', {}).get('count', 20)
  if not isinstance(count, int) or isinstance(count, bool) or count < 1:
   raise ValueError('Некорректное количество вопросов в билете')
- return min(count, len(bank['questions']))
+ return count if bank.get('selection', {}).get('unique_by_text') else min(count, len(bank['questions']))
 
 def initialize_test_banks(c):
  c.executescript('''CREATE TABLE IF NOT EXISTS uploaded_test_banks(id TEXT PRIMARY KEY,department TEXT NOT NULL,name TEXT NOT NULL,version TEXT NOT NULL,bank TEXT NOT NULL,filename TEXT NOT NULL,data BLOB NOT NULL,size INTEGER NOT NULL,created INTEGER NOT NULL,created_by INTEGER NOT NULL,active INTEGER NOT NULL DEFAULT 1);
@@ -66,8 +66,32 @@ def module_name(c,module):
  qs=json.loads(old['questions']) if old else []
  return qs[0].get('test_name',module) if qs else module
 
+def question_key(question):
+ text=re.sub(r'^\s*\d+[.)]\s+', '', question['question'])
+ return ' '.join(text.split()).casefold()
+
+def question_history(c,user_id,bank):
+ if bank.get('selection', {}).get('unique_by_text'):
+  # Include previous uploads and attempts made before assignment tracking existed.
+  return c.execute('SELECT questions FROM attempts WHERE user_id=? AND finished IS NOT NULL ORDER BY started DESC,id DESC',(user_id,)).fetchall()
+ return c.execute('SELECT a.questions FROM test_question_assignments ca JOIN attempts a ON a.id=ca.attempt_id WHERE ca.user_id=? AND ca.version=? AND a.finished IS NOT NULL ORDER BY ca.id DESC',(user_id,bank['version'])).fetchall()
+
 def select_questions(bank,previous_attempts=(),count=None):
  count=question_count(bank,count)
+ if bank.get('selection', {}).get('unique_by_text'):
+  unique={}
+  for q in bank['questions']:unique.setdefault(question_key(q),q['id'])
+  if len(unique)<count:
+   raise ValueError('Для теста кассиров нужны '+str(count)+' уникальных вопросов. В банке доступно '+str(len(unique))+'. Попросите администратора дополнить банк вопросов.')
+  counts=dict.fromkeys(unique,0);previous=set()
+  for index,old in enumerate(previous_attempts):
+   seen={question_key(q) for q in json.loads(old['questions'])}&unique.keys()
+   if index==0:previous=seen
+   for key in seen:counts[key]+=1
+  keys=list(unique);rng=secrets.SystemRandom();rng.shuffle(keys)
+  keys.sort(key=lambda key:(counts[key]>0,counts[key],key in previous))
+  chosen=[unique[key] for key in keys[:count]];rng.shuffle(chosen)
+  return chosen
  ids=[q['id'] for q in bank['questions']];counts={qid:0 for qid in ids};previous=set()
  for index,old in enumerate(previous_attempts):
   seen={q['id'] for q in json.loads(old['questions']) if q['id'] in counts}
@@ -156,3 +180,4 @@ def export_docx(title,bank):
   archive.writestr('_rels/.rels','<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
   archive.writestr('word/document.xml',document)
  return output.getvalue()
+

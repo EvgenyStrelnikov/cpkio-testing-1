@@ -2,11 +2,13 @@
 import ast
 import copy
 import json
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 import app
-from testbanks import configure_department_bank, question_count, select_questions, ELECTRICAL_SUPPLEMENT
+from testbanks import configure_department_bank, question_count, select_questions, question_key, question_history, ELECTRICAL_SUPPLEMENT
 
 class TechnicalTickets(unittest.TestCase):
  def check_ticket(self, bank, expected, topic=None):
@@ -59,10 +61,11 @@ class TechnicalTickets(unittest.TestCase):
   self.assertEqual(question_count(configured),70)
   self.check_ticket(configured,70,'ЭЛЕКТРОБЕЗОПАСНОСТ')
  def test_other_roles_unchanged(self):
-  self.assertEqual(question_count(app.CASHIER),40)
+  self.assertEqual(question_count(app.CASHIER),60)
   self.assertEqual(question_count(app.OPERATOR_BANKS['primary']),42)
   self.assertEqual(question_count(app.OPERATOR_BANKS['secondary']),23)
-  self.check_ticket(app.CASHIER,40)
+  with self.assertRaisesRegex(ValueError,'60 уникальных вопросов'):
+   select_questions(app.CASHIER)
   self.check_ticket(app.OPERATOR_BANKS['primary'],42)
   self.check_ticket(app.OPERATOR_BANKS['secondary'],23)
  def modules(self, session=None, loaded=None):
@@ -80,7 +83,7 @@ class TechnicalTickets(unittest.TestCase):
   modules={m['id']:m for m in self.modules()}
   self.assertEqual((modules['electrician-combined']['questions'],modules['electrician-combined']['ticket_count']), (302,70))
   self.assertEqual((modules['mechanic-combined']['questions'],modules['mechanic-combined']['ticket_count']), (353,70))
-  self.assertEqual(modules['cashier-basics']['ticket_count'],40)
+  self.assertEqual(modules['cashier-basics']['ticket_count'],60)
  def test_uploaded_module_counts(self):
   loaded=dict(id='uploaded-test',name='Test',department='Служба энергетики',bank=app.ELECTRICIAN)
   modules=self.modules({'profile':json.dumps({'dept':'Служба энергетики'})},loaded)
@@ -90,7 +93,7 @@ class TechnicalTickets(unittest.TestCase):
   for position,bank in [('mechanic',app.MECHANIC),('electrician',app.ELECTRICIAN)]:
    self.assertEqual(app.test_duration(bank,position),2700)
    self.assertEqual(bank['test_seconds'],2700)
-  self.assertEqual(app.test_duration(app.CASHIER,'cashier'),1800)
+  self.assertEqual(app.test_duration(app.CASHIER,'cashier'),3600)
   self.assertEqual(app.test_duration(app.OPERATOR_BANKS['primary'],'operator'),1800)
   self.assertEqual(app.test_duration(app.OPERATOR_BANKS['secondary'],'operator'),1200)
  def test_public_technical_timer(self):
@@ -98,7 +101,7 @@ class TechnicalTickets(unittest.TestCase):
   for name in ['mechanic-combined','electrician-combined']:
    self.assertEqual(modules[name]['test_seconds'],2700)
    self.assertEqual(modules[name]['ticket_count'],70)
-  self.assertEqual(modules['cashier-basics']['test_seconds'],1800)
+  self.assertEqual(modules['cashier-basics']['test_seconds'],3600)
  def test_uploaded_technical_timer(self):
   for dept,bank in [('Служба энергетики',app.ELECTRICIAN),('Служба эксплуатации',app.MECHANIC)]:
    loaded=dict(id='uploaded-test',name='Test',department=dept,bank=bank)
@@ -165,5 +168,86 @@ class TechnicalTickets(unittest.TestCase):
   for filename in ['app.py','testbanks.py']:
    ast.parse(Path(filename).read_text(), filename=filename)
 
+class CashierTickets(unittest.TestCase):
+ def bank(self):
+  raw=dict(version='cashier-upload',questions=[dict(id='new-'+str(i),question='Question '+str(i),options=[dict(id='A',text='Yes'),dict(id='B',text='No')],answer='A') for i in range(128)])
+  return configure_department_bank(raw,'Служба кассиров')
+ def test_rotation_and_exhaustion(self):
+  bank=self.bank();byid={q['id']:q for q in bank['questions']};history=[];used=set();previous=set()
+  for attempt in range(8):
+   chosen=set(select_questions(bank,history))
+   self.assertEqual(len(chosen),60)
+   fresh=set(byid)-used
+   self.assertEqual(len(chosen&fresh),min(60,len(fresh)))
+   self.assertFalse(chosen&previous)
+   history.insert(0,{'questions':json.dumps([byid[k] for k in chosen])})
+   used|=chosen;previous=chosen
+  self.assertEqual(len(used),128)
+ def test_content_duplicates_and_changed_ids(self):
+  bank=self.bank()
+  old=[dict(q,id='old-'+q['id'],question='  '+q['question'].upper()+'\n ') for q in bank['questions'][:60]]
+  bank['questions'].append(dict(bank['questions'][0],id='duplicate'))
+  selected=select_questions(bank,[{'questions':json.dumps(old)}])
+  byid={q['id']:q for q in bank['questions']}
+  self.assertEqual(len({question_key(byid[k]) for k in selected}),60)
+  self.assertFalse({question_key(q) for q in old}&{question_key(byid[k]) for k in selected})
+  bank['questions']=[dict(bank['questions'][0],id=str(i)) for i in range(128)]
+  with self.assertRaisesRegex(ValueError,'60 уникальных вопросов'):
+   select_questions(bank)
+ def test_repeats_prefer_less_used_and_avoid_previous_on_ties(self):
+  bank=self.bank();bank['questions']=bank['questions'][:70];qs=bank['questions']
+  history=[{'questions':json.dumps(qs[:60])},{'questions':json.dumps(qs[:10])}]
+  selected=set(select_questions(bank,history))
+  self.assertTrue({q['id'] for q in qs[60:]}<=selected)
+  self.assertFalse({q['id'] for q in qs[:10]}&selected)
+ def test_history_includes_previous_uploads_only_for_same_employee(self):
+  bank=self.bank();c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row
+  try:
+   c.execute('CREATE TABLE attempts(id TEXT,user_id INTEGER,started INTEGER,finished INTEGER,questions TEXT)')
+   for row in [('old',1,10,20,'[]'),('recent',1,30,40,'[]'),('active',1,50,None,'[]'),('other',2,60,70,'[]')]:
+    c.execute('INSERT INTO attempts VALUES(?,?,?,?,?)',row)
+   c.execute("UPDATE attempts SET questions=? WHERE id='old'",(json.dumps(bank['questions'][:60]),))
+   history=question_history(c,1,bank)
+   self.assertEqual(len(history),2)
+   chosen=set(select_questions(bank,history))
+   self.assertFalse(chosen&{q['id'] for q in bank['questions'][:60]})
+   self.assertEqual(len(question_history(c,2,bank)),1)
+  finally:c.close()
+ def test_uploaded_module_and_start_deadline(self):
+  bank=self.bank();loaded=dict(id='uploaded-cashier',name='Cashier',department='Служба кассиров',bank=bank)
+  modules=TechnicalTickets().modules({'profile':json.dumps({'dept':'Служба кассиров'})},loaded)
+  self.assertEqual((modules[0]['questions'],modules[0]['ticket_count'],modules[0]['test_seconds']),(128,60,3600))
+  c=sqlite3.connect(':memory:');c.row_factory=sqlite3.Row
+  c.execute('CREATE TABLE attempts(id TEXT PRIMARY KEY,session TEXT,employee TEXT,started INTEGER,finished INTEGER,version TEXT,questions TEXT,answers TEXT,attraction TEXT,position TEXT,deadline INTEGER,questionnaire TEXT,user_id INTEGER)')
+  c.execute('CREATE TABLE test_question_assignments(id INTEGER PRIMARY KEY,user_id INTEGER,attempt_id TEXT,version TEXT)')
+  @contextmanager
+  def database():
+   with c:yield c
+  class Request:
+   path='/api/start'
+   account_post=lambda self,*a:False
+   messaging_post=lambda self,*a:False
+   def require(self,**kwargs):return dict(user_id=1,token='session',employee='Employee',position='cashier',profile=json.dumps({'dept':'Служба кассиров'}))
+   def attempt_view(self,row):return dict(row)
+   def send(self,value):self.result=value
+  request=Request()
+  try:
+   with patch('app.db',database),patch('app.expire'),patch('app.recent_questionnaire',return_value={}),patch('app.active_bank',return_value=loaded):
+    app.Handler.post(request,{})
+    first=request.result
+    self.assertEqual(len(json.loads(first['questions'])),60)
+    self.assertEqual(first['deadline']-first['started'],3600)
+    # A running attempt must be resumed rather than replaced.
+    app.Handler.post(request,{})
+    self.assertEqual(request.result['id'],first['id'])
+    c.execute('UPDATE attempts SET finished=started+100');c.commit()
+    loaded['bank']=dict(bank,version='replacement-upload')
+    app.Handler.post(request,{})
+    second=request.result
+    self.assertEqual(second['deadline']-second['started'],3600)
+    self.assertFalse({question_key(q) for q in json.loads(first['questions'])}&{question_key(q) for q in json.loads(second['questions'])})
+  finally:c.close()
+
 if __name__=='__main__':
  unittest.main()
+
